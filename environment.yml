@@ -1,0 +1,32 @@
+name: napari
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.11
+  - vispy
+  - zarr
+  - matplotlib-inline
+  - numpy
+  - superqt
+  - dask
+  - scipy
+  - magicgui
+  - requests
+  - blas[build=openblas]
+  - pyqt
+  - pandas
+  - numba
+  - imageio
+  - qtpy
+  - brotli-python
+  - scikit-image
+  - napari=0.5.6
+  - pillow
+  - tifffile
+  - pip
+  - pytorch
+  - torchvision
+  - shapely
+  - openpyxl
+prefix: /opt/anaconda3/envs/napari
