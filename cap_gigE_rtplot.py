@@ -4,12 +4,21 @@ import cv2
 import numpy as np
 import time
 import os
+from pathlib import Path
 from collections import deque
 from threading import Thread
 from queue import Queue, Full
 from harvesters.core import Harvester
 from ultralytics import YOLO
 import CM_chase as CM  # 撮影開始/終了を通知して色サイクルを同期させる
+try:
+    from compute_powerlaw_interval_only import analyze_trajectory_array, save_result as save_powerlaw_result
+except Exception as e:
+    analyze_trajectory_array = None
+    save_powerlaw_result = None
+    POWERLAW_IMPORT_ERROR = e
+else:
+    POWERLAW_IMPORT_ERROR = None
 # CM.set_max_radius(150)
 # =============================================================
 #  保存（撮影）関連のユーザー設定
@@ -21,6 +30,17 @@ BMP_WORKERS      = max(4, min(8, (os.cpu_count() or 8) // 2))  # 保存ワーカ
 QUEUE_MAXSIZE    = 128                     # 保存待ちキュー深さ
 LOCK_TO_FRAMES   = True                    # True: 必ずN枚保存 / False: 時間優先
 USE_WIN_TIMER_BOOST = True                 # Windowsタイマー分解能を1msに
+
+# =============================================================
+#  Power-law / Levy Walk 解析用データ出力
+# =============================================================
+POWERLAW_ENABLED = True                    # True: 撮影中の座標を解析用に保存
+POWERLAW_ANALYZE_ON_CAPTURE_END = True     # True: 撮影終了時に判定まで実行
+POWERLAW_NUM_FISH = None                   # 既知なら匹数を整数で指定。Noneは検出数から自動拡張
+POWERLAW_SERIES_TYPE = "com"               # 群れ重心の移動を解析
+POWERLAW_MIN_FRAMES = 30                   # 解析に使う最小フレーム数
+POWERLAW_MAX_MATCH_DISTANCE = 80.0         # 同一個体とみなす最大移動距離(px)
+POWERLAW_HELPER = "Baysian_power_law_test_with_cutoff.py"
 
 # =============================================================
 #  リアルタイム可視化関連（NND/IIDグラフ）
@@ -58,6 +78,153 @@ def save_worker(q: Queue, folder: str, worker_id: int):
             print(f"[SAVE-ERR][worker {worker_id}] idx={idx}: {e}")
         finally:
             q.task_done()
+
+
+class PowerlawTrajectoryRecorder:
+    """Build a (T, 2, N) trajectory array from per-frame detection centroids."""
+
+    def __init__(self, num_fish=None, max_match_distance=80.0):
+        self.num_fish = num_fish
+        self.max_match_distance = float(max_match_distance)
+        self.tracks = [None] * int(num_fish) if num_fish is not None else []
+        self.rows = []
+        self.frame_ids = []
+        self.timestamps = []
+        self.detected_counts = []
+
+    def update(self, frame_id, centroids, timestamp):
+        detections = [np.asarray(c, dtype=float) for c in centroids]
+        assigned = [None] * len(self.tracks)
+        unmatched = set(range(len(detections)))
+
+        candidates = []
+        for track_idx, prev in enumerate(self.tracks):
+            if prev is None or not np.all(np.isfinite(prev)):
+                continue
+            for det_idx, det in enumerate(detections):
+                candidates.append((float(np.linalg.norm(det - prev)), track_idx, det_idx))
+
+        for dist, track_idx, det_idx in sorted(candidates, key=lambda x: x[0]):
+            if dist > self.max_match_distance:
+                continue
+            if assigned[track_idx] is not None or det_idx not in unmatched:
+                continue
+            assigned[track_idx] = detections[det_idx]
+            unmatched.remove(det_idx)
+
+        for det_idx in list(unmatched):
+            empty_idx = self._first_empty_slot(assigned)
+            if empty_idx is None:
+                if self.num_fish is not None:
+                    continue
+                self.tracks.append(None)
+                assigned.append(None)
+                empty_idx = len(assigned) - 1
+            assigned[empty_idx] = detections[det_idx]
+            unmatched.remove(det_idx)
+
+        for track_idx, det in enumerate(assigned):
+            if det is not None:
+                self.tracks[track_idx] = det
+
+        self.rows.append(assigned)
+        self.frame_ids.append(int(frame_id))
+        self.timestamps.append(float(timestamp))
+        self.detected_counts.append(len(detections))
+
+    def _first_empty_slot(self, assigned):
+        for idx, det in enumerate(assigned):
+            prev = self.tracks[idx] if idx < len(self.tracks) else None
+            if det is None and (prev is None or not np.all(np.isfinite(prev))):
+                return idx
+        return None
+
+    def to_arrays(self):
+        frame_count = len(self.rows)
+        track_count = len(self.tracks)
+        if frame_count == 0 or track_count == 0:
+            return None, None
+
+        raw = np.full((frame_count, 2, track_count), np.nan, dtype=float)
+        for t, row in enumerate(self.rows):
+            for n, det in enumerate(row[:track_count]):
+                if det is not None:
+                    raw[t, :, n] = det
+
+        if self.num_fish is None:
+            valid_tracks = np.any(np.all(np.isfinite(raw), axis=1), axis=0)
+            raw = raw[:, :, valid_tracks]
+            if raw.shape[2] == 0:
+                return None, None
+
+        return raw, fill_missing_positions(raw)
+
+
+def fill_missing_positions(raw_positions):
+    filled = np.asarray(raw_positions, dtype=float).copy()
+    frame_count = filled.shape[0]
+    frame_index = np.arange(frame_count)
+    for n in range(filled.shape[2]):
+        for axis in range(2):
+            series = filled[:, axis, n]
+            valid = np.isfinite(series)
+            if not np.any(valid):
+                filled[:, axis, n] = 0.0
+            elif np.sum(valid) == 1:
+                filled[:, axis, n] = series[valid][0]
+            else:
+                filled[:, axis, n] = np.interp(frame_index, frame_index[valid], series[valid])
+    return filled
+
+
+def finalize_powerlaw_recording(recorder, folder):
+    if not POWERLAW_ENABLED or recorder is None:
+        return
+
+    raw_positions, positions = recorder.to_arrays()
+    if positions is None:
+        print("[POWERLAW] 解析用座標が記録されていません。")
+        return
+    if positions.shape[0] < POWERLAW_MIN_FRAMES:
+        print(f"[POWERLAW] フレーム数不足のため解析をスキップ: T={positions.shape[0]}")
+        return
+
+    output_dir = Path(folder) if folder else Path(".")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    trajectory_path = output_dir / "powerlaw_trajectory.npz"
+    np.savez_compressed(
+        trajectory_path,
+        pos=positions,
+        pos_raw=raw_positions,
+        frame_id=np.asarray(recorder.frame_ids, dtype=int),
+        timestamp=np.asarray(recorder.timestamps, dtype=float),
+        detected_count=np.asarray(recorder.detected_counts, dtype=int),
+        time_length=np.asarray([positions.shape[0]], dtype=int),
+        degrees_of_freedom=np.asarray([positions.shape[1]], dtype=int),
+        num_fish=np.asarray([positions.shape[2]], dtype=int),
+    )
+    print(f"[POWERLAW] trajectory saved: {trajectory_path}")
+    print(f"[POWERLAW] shape: T={positions.shape[0]}, dof={positions.shape[1]}, N={positions.shape[2]}")
+
+    if not POWERLAW_ANALYZE_ON_CAPTURE_END:
+        return
+    if analyze_trajectory_array is None or save_powerlaw_result is None:
+        print(f"[POWERLAW] 解析モジュールを読み込めないため判定をスキップ: {POWERLAW_IMPORT_ERROR}")
+        return
+
+    try:
+        result = analyze_trajectory_array(
+            positions,
+            helper=POWERLAW_HELPER,
+            series_type=POWERLAW_SERIES_TYPE,
+            keep_arrays=False,
+        )
+        result["trajectory_path"] = str(trajectory_path)
+        result_path = output_dir / "powerlaw_result.json"
+        save_powerlaw_result(result, result_path)
+        print(f"[POWERLAW] judgment: {result.get('judgment')}")
+    except Exception as e:
+        print(f"[POWERLAW] 解析に失敗しました: {e}")
 
 # =============================================================
 #  YOLO モデルのロード（環境に合わせてパスを調整）
@@ -112,6 +279,7 @@ start_perf = 0.0
 overruns = 0
 put_retries = 0
 save_folder = None
+powerlaw_recorder = None
 
 try:
     while True:
@@ -163,6 +331,8 @@ try:
                     print(f"[CAPTURE END] 保存枚数: {frame_idx}")
                     print(f"[CAPTURE END] 実測時間: {elapsed_cap:.3f} s, 平均FPS(保存基準): {frame_idx/max(elapsed_cap,1e-9):.3f}")
                     print(f"[CAPTURE END] スケジュール遅延(overruns): {overruns}, キュー満杯再試行(put_retries): {put_retries}")
+                    finalize_powerlaw_recording(powerlaw_recorder, save_folder)
+                    powerlaw_recorder = None
                     # CM側の自動色サイクルを停止
                     try:
                         CM.notify_capture_stopped()
@@ -185,6 +355,9 @@ try:
                 cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
                 cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
                 centroids.append((cx, cy))
+
+        if capturing and powerlaw_recorder is not None:
+            powerlaw_recorder.update(frame_id, centroids, time.time())
         # -----------------------------------------------------
         # 群れの重心と追従円の描画（半径=重心から最遠個体まで）
         # -----------------------------------------------------
@@ -293,6 +466,10 @@ try:
             frame_idx      = 0
             overruns       = 0
             put_retries    = 0
+            powerlaw_recorder = PowerlawTrajectoryRecorder(
+                num_fish=POWERLAW_NUM_FISH,
+                max_match_distance=POWERLAW_MAX_MATCH_DISTANCE,
+            ) if POWERLAW_ENABLED else None
 
             print(f"[CAPTURE START] {CAPTURE_FPS} fps × {CAPTURE_DURATION} s = {target_frames} 枚 → {save_folder}")
             capturing = True
@@ -313,6 +490,8 @@ finally:
                 q.put(None)
             for t in workers:
                 t.join()
+            finalize_powerlaw_recording(powerlaw_recorder, save_folder)
+            powerlaw_recorder = None
     except Exception:
         pass
 

@@ -35,6 +35,141 @@ from powerlaw_interval_core import (
 DEFAULT_HELPER = "Baysian_power_law_test_with_cutoff.py"
 
 
+class BasicPowerlawHelper:
+    """Fallback helper for COM-based analysis when the original helper is absent."""
+
+    @staticmethod
+    def center_of_mass_trajectory(X: np.ndarray):
+        return X[:, 0, :].mean(axis=1), X[:, 1, :].mean(axis=1)
+
+    @staticmethod
+    def center_step_lengths(cx: np.ndarray, cy: np.ndarray):
+        return np.hypot(np.diff(cx), np.diff(cy))
+
+    @staticmethod
+    def make_threshold(series, mode: str = "quantile", q: float = 0.8, value=None):
+        series = np.asarray(series, dtype=float)
+        finite = series[np.isfinite(series)]
+        if finite.size == 0:
+            raise ValueError("series contains no finite values")
+        if mode == "value":
+            if value is None:
+                raise ValueError("threshold_value is required when threshold_mode='value'")
+            return float(value)
+        if mode == "quantile":
+            return float(np.quantile(finite, q))
+        raise ValueError(f"unknown threshold mode: {mode}")
+
+    @staticmethod
+    def flight_lengths_from_series(series, threshold):
+        flights = []
+        current = 0.0
+        for value in np.asarray(series, dtype=float):
+            if np.isfinite(value) and value >= threshold:
+                current += float(value)
+            elif current > 0.0:
+                flights.append(current)
+                current = 0.0
+        if current > 0.0:
+            flights.append(current)
+        return np.asarray(flights, dtype=float)
+
+    @staticmethod
+    def relative_positions(X: np.ndarray, cx: np.ndarray, cy: np.ndarray):
+        return X[:, 0, :] - cx[:, None], X[:, 1, :] - cy[:, None]
+
+    @staticmethod
+    def decompose_rad_tan(rx: np.ndarray, ry: np.ndarray):
+        vx = np.diff(rx, axis=0)
+        vy = np.diff(ry, axis=0)
+        r0x = rx[:-1]
+        r0y = ry[:-1]
+        rnorm = np.maximum(np.hypot(r0x, r0y), 1e-12)
+        ux = r0x / rnorm
+        uy = r0y / rnorm
+        v_rad = vx * ux + vy * uy
+        v_tan = -vx * uy + vy * ux
+        abs_v_rad = np.abs(v_rad)
+        abs_v_tan = np.abs(v_tan)
+        abs_v = np.hypot(vx, vy)
+        lz = np.nanmean(r0x * vy - r0y * vx, axis=1)
+        return abs_v_rad, abs_v_tan, abs_v, lz
+
+    @staticmethod
+    def polarization_series(X: np.ndarray):
+        vx = np.diff(X[:, 0, :], axis=0)
+        vy = np.diff(X[:, 1, :], axis=0)
+        speed = np.maximum(np.hypot(vx, vy), 1e-12)
+        ux = vx / speed
+        uy = vy / speed
+        return np.hypot(np.nanmean(ux, axis=1), np.nanmean(uy, axis=1))
+
+
+def resolve_helper_path(helper: str | Path = DEFAULT_HELPER) -> Path:
+    script_dir = Path(__file__).resolve().parent
+    helper_path = Path(helper)
+    if not helper_path.exists():
+        helper_path = script_dir / helper_path
+    return helper_path
+
+
+def load_analysis_helper(helper: str | Path = DEFAULT_HELPER):
+    helper_path = resolve_helper_path(helper)
+    if helper_path.exists():
+        return load_helper_module(helper_path)
+    return BasicPowerlawHelper()
+
+
+def analyze_trajectory_array(
+    positions: np.ndarray,
+    helper: str | Path = DEFAULT_HELPER,
+    start: int = 0,
+    end: int | None = None,
+    series_type: str = "com",
+    individual: int | None = None,
+    threshold_mode: str = "quantile",
+    threshold_q: float = 0.8,
+    threshold_value: float | None = None,
+    milling_q: float = 0.8,
+    schooling_q: float = 0.8,
+    max_xmins: int = 30,
+    min_tail: int = 10,
+    keep_arrays: bool = False,
+) -> dict:
+    """Analyze an in-memory trajectory array shaped (T, 2, N)."""
+    X = np.asarray(positions, dtype=float)
+    if X.ndim != 3 or X.shape[1] != 2:
+        raise ValueError(f"positions must have shape (T, 2, N), got {X.shape}")
+    if X.shape[0] < 3:
+        raise ValueError(f"positions must contain at least 3 time points, got {X.shape[0]}")
+    if X.shape[2] < 1:
+        raise ValueError("positions must contain at least one individual")
+    if not np.all(np.isfinite(X)):
+        raise ValueError("positions must not contain NaN or infinite values")
+
+    helper_module = load_analysis_helper(helper)
+    result = analyze_positions(
+        X,
+        helper_module,
+        start=start,
+        end=end,
+        series_type=series_type,
+        individual=individual,
+        threshold_mode=threshold_mode,
+        threshold_q=threshold_q,
+        threshold_value=threshold_value,
+        milling_q=milling_q,
+        schooling_q=schooling_q,
+        max_xmins=max_xmins,
+        min_tail=min_tail,
+        keep_arrays=keep_arrays,
+    )
+    result["time_length"] = int(X.shape[0])
+    result["degrees_of_freedom"] = int(X.shape[1])
+    result["num_fish"] = int(X.shape[2])
+    return result
+
+
 def generate_random_trajectory(T: int = 3000, N: int = 20, seed: int = 0) -> np.ndarray:
     """Generate a simple random group trajectory, shape (T, 2, N)."""
     rng = np.random.default_rng(seed)
@@ -241,13 +376,10 @@ def main() -> None:
     parser.add_argument("--save", default=None, help="optional result file (.csv or .json); default is no output file")
     args = parser.parse_args()
 
-    script_dir = Path(__file__).resolve().parent
-    helper_path = Path(args.helper)
-    if not helper_path.exists():
-        helper_path = script_dir / args.helper
+    helper_path = resolve_helper_path(args.helper)
 
     if args.demo == "auto":
-        helper = load_helper_module(helper_path)
+        helper = load_analysis_helper(helper_path)
         X = generate_random_trajectory(T=args.demo_T, N=args.demo_N, seed=args.demo_seed)
         result = analyze_positions(X, helper, **common_analysis_kwargs(args))
         result["trajectory_path"] = "<auto-generated random demo>"
@@ -255,22 +387,18 @@ def main() -> None:
     elif args.demo == "sample":
         if args.sample is None:
             raise ValueError("--demo sample requires --sample sample_trajectory.npy or .npz")
-        result = analyze_interval(
-            args.sample,
-            helper_path,
-            key=args.key,
-            **common_analysis_kwargs(args),
-        )
+        helper = load_analysis_helper(helper_path)
+        X = load_positions(args.sample, key=args.key)
+        result = analyze_positions(X, helper, **common_analysis_kwargs(args))
+        result["trajectory_path"] = args.sample
         title_prefix = "sample demo"
     else:
         if args.trajectory is None:
             raise ValueError("normal mode requires --trajectory, or use --demo auto / --demo sample")
-        result = analyze_interval(
-            args.trajectory,
-            helper_path,
-            key=args.key,
-            **common_analysis_kwargs(args),
-        )
+        helper = load_analysis_helper(helper_path)
+        X = load_positions(args.trajectory, key=args.key)
+        result = analyze_positions(X, helper, **common_analysis_kwargs(args))
+        result["trajectory_path"] = args.trajectory
         title_prefix = "data"
 
     print_summary(result)
