@@ -41,6 +41,8 @@ POWERLAW_SERIES_TYPE = "com"               # 群れ重心の移動を解析
 POWERLAW_MIN_FRAMES = 30                   # 解析に使う最小フレーム数
 POWERLAW_MAX_MATCH_DISTANCE = 80.0         # 同一個体とみなす最大移動距離(px)
 POWERLAW_HELPER = "Baysian_power_law_test_with_cutoff.py"
+POWERLAW_FLIGHT_INTERVALS_SEC = (0.2, 0.5, 1.0, 2.0, 5.0)  # flight_countを出す時間幅(秒)
+POWERLAW_FLIGHT_THRESHOLD_Q = 0.8           # 各時間幅のステップ長分布で使う閾値分位点
 
 # =============================================================
 #  リアルタイム可視化関連（NND/IIDグラフ）
@@ -177,6 +179,119 @@ def fill_missing_positions(raw_positions):
     return filled
 
 
+def flight_lengths_from_step_series(series, threshold):
+    flights = []
+    current = 0.0
+    for value in np.asarray(series, dtype=float):
+        if np.isfinite(value) and value >= threshold:
+            current += float(value)
+        elif current > 0.0:
+            flights.append(current)
+            current = 0.0
+    if current > 0.0:
+        flights.append(current)
+    return np.asarray(flights, dtype=float)
+
+
+def compute_interval_flight_counts(positions, timestamps, intervals_sec, threshold_q=0.8):
+    positions = np.asarray(positions, dtype=float)
+    timestamps = np.asarray(timestamps, dtype=float)
+    if positions.ndim != 3 or positions.shape[1] != 2:
+        raise ValueError(f"positions must have shape (T, 2, N), got {positions.shape}")
+    if timestamps.shape[0] != positions.shape[0]:
+        raise ValueError("timestamps length must match positions time length")
+
+    valid_time = np.isfinite(timestamps)
+    positions = positions[valid_time]
+    timestamps = timestamps[valid_time]
+    if timestamps.size < 2:
+        return []
+
+    order = np.argsort(timestamps)
+    timestamps = timestamps[order]
+    positions = positions[order]
+    strictly_increasing = np.r_[True, np.diff(timestamps) > 0]
+    timestamps = timestamps[strictly_increasing]
+    positions = positions[strictly_increasing]
+    if timestamps.size < 2:
+        return []
+
+    com_x = np.nanmean(positions[:, 0, :], axis=1)
+    com_y = np.nanmean(positions[:, 1, :], axis=1)
+    duration = float(timestamps[-1] - timestamps[0])
+    rows = []
+
+    for interval_sec in intervals_sec:
+        interval_sec = float(interval_sec)
+        if not np.isfinite(interval_sec) or interval_sec <= 0:
+            continue
+
+        sample_count = int(np.floor(duration / interval_sec)) + 1
+        if sample_count < 2:
+            rows.append({
+                "interval_sec": interval_sec,
+                "sample_count": sample_count,
+                "step_count": 0,
+                "threshold_q": float(threshold_q),
+                "threshold": np.nan,
+                "flight_count": 0,
+                "mean_step": np.nan,
+                "median_step": np.nan,
+                "max_step": np.nan,
+                "total_flight_length": 0.0,
+                "mean_flight_length": np.nan,
+            })
+            continue
+
+        grid = timestamps[0] + np.arange(sample_count, dtype=float) * interval_sec
+        x = np.interp(grid, timestamps, com_x)
+        y = np.interp(grid, timestamps, com_y)
+        steps = np.hypot(np.diff(x), np.diff(y))
+        steps = steps[np.isfinite(steps)]
+        if steps.size == 0:
+            threshold = np.nan
+            flights = np.asarray([], dtype=float)
+        else:
+            threshold = float(np.quantile(steps, threshold_q))
+            flights = flight_lengths_from_step_series(steps, threshold)
+
+        rows.append({
+            "interval_sec": interval_sec,
+            "sample_count": int(sample_count),
+            "step_count": int(steps.size),
+            "threshold_q": float(threshold_q),
+            "threshold": threshold,
+            "flight_count": int(flights.size),
+            "mean_step": float(np.mean(steps)) if steps.size else np.nan,
+            "median_step": float(np.median(steps)) if steps.size else np.nan,
+            "max_step": float(np.max(steps)) if steps.size else np.nan,
+            "total_flight_length": float(np.sum(flights)) if flights.size else 0.0,
+            "mean_flight_length": float(np.mean(flights)) if flights.size else np.nan,
+        })
+
+    return rows
+
+
+def save_interval_flight_counts(rows, output_path):
+    fieldnames = [
+        "interval_sec",
+        "sample_count",
+        "step_count",
+        "threshold_q",
+        "threshold",
+        "flight_count",
+        "mean_step",
+        "median_step",
+        "max_step",
+        "total_flight_length",
+        "mean_flight_length",
+    ]
+    with open(output_path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def finalize_powerlaw_recording(recorder, folder):
     if not POWERLAW_ENABLED or recorder is None:
         return
@@ -205,6 +320,19 @@ def finalize_powerlaw_recording(recorder, folder):
     )
     print(f"[POWERLAW] trajectory saved: {trajectory_path}")
     print(f"[POWERLAW] shape: T={positions.shape[0]}, dof={positions.shape[1]}, N={positions.shape[2]}")
+
+    try:
+        interval_rows = compute_interval_flight_counts(
+            positions,
+            recorder.timestamps,
+            POWERLAW_FLIGHT_INTERVALS_SEC,
+            threshold_q=POWERLAW_FLIGHT_THRESHOLD_Q,
+        )
+        interval_path = output_dir / "flight_count_by_interval.csv"
+        save_interval_flight_counts(interval_rows, interval_path)
+        print(f"[POWERLAW] interval flight_count saved: {interval_path}")
+    except Exception as e:
+        print(f"[POWERLAW] 時間幅別flight_countの保存に失敗しました: {e}")
 
     if not POWERLAW_ANALYZE_ON_CAPTURE_END:
         return
